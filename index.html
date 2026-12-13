@@ -140,6 +140,10 @@
     firebase.auth(ecLicApp).onAuthStateChanged(function(u){ if(u) resolve(u.uid); });
     firebase.auth(ecLicApp).signInAnonymously().catch(function(){ resolve(null); });
   });
+  // Lee lo que la App de Reparto (Multi / Individual) dejó para este código.
+  // cb(movs,error): error=true si no se pudo leer (sin conexión o permisos).
+  // Acepta también el formato viejo (descripcion / tipo 'egreso' / fecha dd/mm/aaaa).
+  window.leerSincReparto=function(token,cb){if(!token||!db)return cb([],true);db.collection('sinc_reparto').doc(token).collection('movimientos').get().then(function(snap){var movs=[];snap.forEach(function(d){var x=d.data()||{};var f=String(x.fecha||'');var m=f.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);if(m)f=m[3]+'-'+('0'+m[2]).slice(-2)+'-'+('0'+m[1]).slice(-2);var tipo=x.tipo==='egreso'?'gasto':x.tipo;if(!(tipo==='ingreso'||tipo==='gasto')||!(Number(x.monto)>0)||!/^\d{4}-\d{2}-\d{2}$/.test(f))return;movs.push({id:x.id||d.id,tipo:tipo,ent:x.ent||'negocio',desc:x.desc||x.descripcion||(tipo==='ingreso'?'Reparto':'Gasto reparto'),monto:Math.round(Number(x.monto)),fecha:f,metodo:x.metodo||'efectivo',cat:x.cat||(tipo==='ingreso'?'Reparto':'Otros'),origen:'reparto'});});cb(movs,false);}).catch(function(e){console.warn('sinc_reparto:',e&&e.code);cb([],true);});};
   window.leerIntegracionLC=function(token,cb){if(!token||!db)return;db.collection('integraciones').doc(token).collection('movs').get().then(function(snap){var movs=[];snap.forEach(function(d){var data=d.data();if(!data.id)data.id=d.id;movs.push(data);});cb(movs);}).catch(function(e){cb([]);});};
 </script>
 <script type="text/babel">
@@ -417,6 +421,63 @@ function useIntegracion(uid){
   };
   return{token,generarToken,importarDesdeLC,importando,ultimaSync};
 }
+// ── Vínculo con la App de Reparto (13/12/2026) ──
+// Mismo arreglo que Emma Control diaria: el código se guarda también en la
+// cuenta (users/<uid>.ecSincToken) para que todos los dispositivos queden
+// vinculados, se puede pegar un código que ya existe, y lo nuevo se trae solo
+// al abrir la app o volver a ella, o con el botón 🔄 del encabezado.
+function useSincReparto(uid){
+  const[token,setToken]=useState(()=>localStorage.getItem('ec_sinc_token')||'');
+  const[importando,setImportando]=useState(false);
+  const[ultimaSync,setUltimaSync]=useState(()=>localStorage.getItem('ec_sinc_ultima')||'');
+  const guardarEnCuenta=t=>{if(uid&&db)db.collection('users').doc(uid).set({ecSincToken:t},{merge:true}).catch(()=>{});};
+  const usarToken=t=>{setToken(t);localStorage.setItem('ec_sinc_token',t);guardarEnCuenta(t);};
+  const generarToken=()=>{const t=genToken();usarToken(t);return t;};
+  const vincularToken=txt=>{const t=String(txt||'').toUpperCase().replace(/[^A-Z0-9]/g,'');if(t.length<3||t.length>16)return false;usarToken(t);return true;};
+  const desvincular=()=>{localStorage.removeItem('ec_sinc_token');localStorage.removeItem('ec_sinc_ultima');setToken('');setUltimaSync('');if(uid&&db&&window.firebase&&firebase.firestore&&firebase.firestore.FieldValue)db.collection('users').doc(uid).update({ecSincToken:firebase.firestore.FieldValue.delete()}).catch(()=>{});};
+  useEffect(()=>{
+    if(!uid||!db)return;
+    let vivo=true;
+    db.collection('users').doc(uid).get().then(snap=>{
+      if(!vivo)return;
+      const enCuenta=snap.exists?(snap.data()||{}).ecSincToken:'';
+      const local=localStorage.getItem('ec_sinc_token')||'';
+      if(!local&&enCuenta){setToken(enCuenta);localStorage.setItem('ec_sinc_token',enCuenta);}
+      else if(local&&!enCuenta)guardarEnCuenta(local);
+    }).catch(()=>{});
+    return()=>{vivo=false;};
+  },[uid]);
+  // opts.movsActuales: lo ya cargado; opts.onFin(n): n nuevos, 0 nada, -1 error, -2 sin código.
+  const importar=(setMovs,opts)=>{
+    const o=opts||{};
+    const avisar=(msg,n)=>{if(o.onFin)o.onFin(n);else alert(msg);};
+    if(!token){avisar('Primero vinculá la App de Reparto',-2);return;}
+    setImportando(true);
+    window.leerSincReparto(token,function(movs,error){
+      setImportando(false);
+      if(error){avisar('No se pudo leer la App de Reparto. Revisá la conexión.',-1);return;}
+      const ahora=new Date().toLocaleString('es-AR');
+      setUltimaSync(ahora);localStorage.setItem('ec_sinc_ultima',ahora);
+      const filtrar=(prev,lista)=>{
+        const ids=new Set(prev.map(m=>m.id).filter(Boolean));
+        const clave=m=>`${m.fecha}|${(m.desc||'').trim().toLowerCase()}|${m.monto}|${m.tipo}`;
+        const disponibles={};
+        prev.forEach(m=>{const k=clave(m);disponibles[k]=(disponibles[k]||0)+1;});
+        return lista.filter(m=>{
+          if(m.id&&ids.has(m.id))return false;
+          const k=clave(m);
+          if(disponibles[k]>0){disponibles[k]--;return false;}
+          return true;
+        });
+      };
+      const nuevos=filtrar(o.movsActuales||[],movs||[]);
+      if(nuevos.length===0){avisar((movs||[]).length===0?'No hay datos nuevos de la App de Reparto':'Todo ya estaba importado (sin duplicados)',0);return;}
+      setMovs(prev=>{const n=filtrar(prev,nuevos);return n.length?[...prev,...n]:prev;});
+      avisar('✅ Se importaron '+nuevos.length+' registro(s) de la App de Reparto',nuevos.length);
+    });
+  };
+  return{token,generarToken,vincularToken,desvincular,importar,importando,ultimaSync};
+}
 
 /* ══ TEMA (4 variantes: 2 oscuras + 2 claras) ══ */
 const TEMAS_VALIDOS_EC=['dark-titanio','dark-medianoche','light-suave','light-contraste','dark-grafito','light-nube','dark-ambar'];
@@ -530,7 +591,7 @@ function RielNav({act,go,onVoz}){
     {act!=='dashboard'&&<button aria-label="Comando por voz" onClick={onVoz} style={{marginTop:'auto',width:50,height:50,borderRadius:25,border:'1px solid var(--border)',background:'var(--card)',color:'var(--text)',display:'flex',alignItems:'center',justifyContent:'center'}}><Ico n="mic" s={21}/></button>}
   </div>;
 }
-function HeaderApp({onInicio}){
+function HeaderApp({onInicio,onRecargar,recargando}){
   const[hora,setHora]=useState(()=>{const d=new Date();return pad(d.getHours())+':'+pad(d.getMinutes());});
   useEffect(()=>{const t=setInterval(()=>{const d=new Date();setHora(pad(d.getHours())+':'+pad(d.getMinutes()));},30000);return()=>clearInterval(t);},[]);
   return<div style={{padding:'14px 16px',background:'var(--card)',borderBottom:'0.5px solid var(--border)',display:'flex',justifyContent:'space-between',alignItems:'center',flexShrink:0}}>
@@ -538,7 +599,10 @@ function HeaderApp({onInicio}){
       <div onClick={onInicio} aria-label="Ir a Inicio" style={{width:32,height:32,borderRadius:9,background:'var(--primary)',display:'flex',alignItems:'center',justifyContent:'center',fontFamily:'var(--fh)',fontWeight:800,fontSize:'0.8rem',color:'#fff',flexShrink:0,letterSpacing:'0.02em',cursor:onInicio?'pointer':'default'}}>EC</div>
       <div style={{fontFamily:'var(--fn)',fontSize:'1.12rem',fontWeight:700,color:'var(--text)',letterSpacing:'-0.01em'}}>{fechaLarga(hoy())}</div>
     </div>
-    <div style={{fontFamily:'var(--fn)',fontSize:'1.3rem',fontWeight:700,color:'var(--text)',letterSpacing:'-0.02em'}}>{hora}</div>
+    <div style={{display:'flex',alignItems:'center',gap:10}}>
+      {onRecargar&&<button onClick={onRecargar} disabled={recargando} aria-label="Traer lo nuevo de la App de Reparto" title="Traer lo nuevo de la App de Reparto" style={{width:34,height:34,borderRadius:10,border:'1px solid var(--border)',background:'var(--card)',color:'var(--text)',fontSize:16,display:'flex',alignItems:'center',justifyContent:'center',cursor:recargando?'default':'pointer',padding:0,flexShrink:0}}>{recargando?<span className="spin">⏳</span>:'🔄'}</button>}
+      <div style={{fontFamily:'var(--fn)',fontSize:'1.3rem',fontWeight:700,color:'var(--text)',letterSpacing:'-0.02em'}}>{hora}</div>
+    </div>
   </div>;
 }
 function Plegable({titulo,defaultOpen,children}){
@@ -1893,7 +1957,8 @@ const TEMAS_INFO_EC=[
   {key:'light-nube',label:'Claro Nube',icon:'☁️',preview:['#f3f5f8','#2563eb','#0e1726']},
   {key:'dark-ambar',label:'Oscuro Ámbar',icon:'🔥',preview:['#17140f','#ffb84d','#f5f1e8']}
 ];
-function Config({user,onCerrarSesion,tema,setTema,diseno,setDiseno,esc,setEsc,integracion,onExportar,onImportar,onLimpiar,onInforme,sincToken,sincImportando,sincUltimaSync,generarSincToken,resetSincToken,importarDesdeReparto}){
+function Config({user,onCerrarSesion,tema,setTema,diseno,setDiseno,esc,setEsc,integracion,onExportar,onImportar,onLimpiar,onInforme,sincRep,onSyncReparto}){
+  const[codigoSR,setCodigoSR]=useState('');
   const cambiarPass=async()=>{if(!window.confirm('¿Enviamos un email para cambiar tu contraseña?'))return;await auth.sendPasswordResetEmail(getLicenciaEC()?.email||'usuario');alert('✅ Email enviado a '+getLicenciaEC()?.email||'usuario');};
   return<div style={S.scr}>
     <div style={{padding:'14px 16px 12px',background:'var(--card)',borderBottom:'0.5px solid var(--border)'}}><span style={{fontFamily:'var(--fh)',fontSize:18,fontWeight:800,color:'var(--text)'}}>Configuración</span></div>
@@ -1909,15 +1974,18 @@ function Config({user,onCerrarSesion,tema,setTema,diseno,setDiseno,esc,setEsc,in
       <BioToggle/>
       <div style={{...S.card,marginBottom:12}}>
         <div style={{fontSize:11,color:'var(--t2)',marginBottom:10,fontWeight:700,textTransform:'uppercase',letterSpacing:'0.04em'}}>🔗 Vincular con App de Reparto</div>
-        {!sincToken?<>
-          <div style={{fontSize:13,color:'var(--t2)',lineHeight:1.6,marginBottom:12}}>Generá un código único y pegalo en tu App de Reparto para sincronizar los movimientos del día.</div>
-          <button style={S.btnP} onClick={generarSincToken}>Generar código de sincronización</button>
+        {!sincRep.token?<>
+          <div style={{fontSize:13,color:'var(--text)',lineHeight:1.5,marginBottom:8}}>¿Tu App de Reparto ya tiene un código? Copialo de ahí y pegalo acá.</div>
+          <input style={{...S.inp,marginBottom:8,fontFamily:'monospace',letterSpacing:'0.15em',textTransform:'uppercase'}} value={codigoSR} onChange={e=>setCodigoSR(e.target.value)} placeholder="Ej: AB23CD45" autoCapitalize="characters"/>
+          <button style={{...S.btnP,marginBottom:12}} onClick={()=>{if(!sincRep.vincularToken(codigoSR))alert('Ese código no parece válido. Copialo tal cual de la App de Reparto.');}}>🔗 Vincular con este código</button>
+          <div style={{fontSize:12,color:'var(--t2)',lineHeight:1.5,marginBottom:8}}>Si todavía no vinculaste nunca, generá uno nuevo y pegalo en la App de Reparto → Config → Vincular con Emma Control.</div>
+          <button style={{...S.btn,width:'100%',padding:'10px',fontSize:13,textAlign:'center'}} onClick={()=>{if(window.confirm('¿Generar un código NUEVO? Si la App de Reparto ya tiene uno, vas a tener que cambiarlo allá también.'))sincRep.generarToken();}}>Generar código nuevo</button>
         </>:<>
           <div style={{fontSize:11,color:'var(--t2)',marginBottom:6,fontWeight:600}}>Tu código de sincronización</div>
-          <div style={{background:'var(--pdim)',border:'1.5px solid var(--pborder)',borderRadius:10,padding:'12px 14px',fontFamily:'monospace',fontSize:22,fontWeight:700,color:'var(--primary)',letterSpacing:'0.2em',textAlign:'center',marginBottom:8}}>{sincToken}</div>
-          <button style={{...S.btnP,marginBottom:8}} onClick={importarDesdeReparto} disabled={sincImportando}>{sincImportando?<span className="spin">⏳</span>:'📥 Importar movimientos del día'}</button>
-          {sincUltimaSync&&<div style={{fontSize:11,color:'var(--t3)',textAlign:'center',marginBottom:8}}>Última sync: {sincUltimaSync}</div>}
-          <button onClick={()=>{if(window.confirm('¿Desvincular?'))resetSincToken();}} style={{...S.btn,width:'100%',padding:'9px',fontSize:12,color:'#dc2626',border:'0.5px solid #fecaca',textAlign:'center'}}>🗑️ Desvincular</button>
+          <div style={{background:'var(--pdim)',border:'1.5px solid var(--pborder)',borderRadius:10,padding:'12px 14px',fontFamily:'monospace',fontSize:22,fontWeight:700,color:'var(--primary)',letterSpacing:'0.2em',textAlign:'center',marginBottom:8}}>{sincRep.token}</div>
+          <button style={{...S.btnP,marginBottom:8}} onClick={onSyncReparto} disabled={sincRep.importando}>{sincRep.importando?<span className="spin">⏳</span>:'📥 Traer ahora de la App de Reparto'}</button>
+          {sincRep.ultimaSync&&<div style={{fontSize:11,color:'var(--t3)',textAlign:'center',marginBottom:8}}>Última sync: {sincRep.ultimaSync}</div>}
+          <button onClick={()=>{if(window.confirm('¿Desvincular?'))sincRep.desvincular();}} style={{...S.btn,width:'100%',padding:'9px',fontSize:12,color:'#dc2626',border:'0.5px solid #fecaca',textAlign:'center'}}>🗑️ Desvincular</button>
         </>}
       </div>
       {setDiseno&&<div style={{...S.card,marginBottom:12}}>
@@ -2176,20 +2244,37 @@ function App(){
   const uid=authUid;
   const integracion=useIntegracion(uid);
 
-  // Sincronización con App de Reparto
-  const[sincToken,setSincToken]=React.useState(()=>localStorage.getItem('ec_sinc_token')||'');
-  const[sincImportando,setSincImportando]=React.useState(false);
-  const[sincUltimaSync,setSincUltimaSync]=React.useState(()=>localStorage.getItem('ec_sinc_ultima')||'');
-  const generarSincToken=()=>{const chars='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';const t=Array.from({length:8},()=>chars[Math.floor(Math.random()*chars.length)]).join('');setSincToken(t);localStorage.setItem('ec_sinc_token',t);};
-  const resetSincToken=()=>{setSincToken('');localStorage.removeItem('ec_sinc_token');localStorage.removeItem('ec_sinc_ultima');};
-  const importarDesdeReparto=async()=>{
-    if(!sincToken||!window.db)return;setSincImportando(true);
-    try{const snap=await window.db.collection('sinc_reparto').doc(sincToken).collection('movimientos').get();if(snap.empty){alert('No hay datos nuevos de la App de Reparto');setSincImportando(false);return;}let nuevos=0;snap.forEach(doc=>{const d=doc.data();if(!movs.find(m=>m.id===d.id)){setMovs(prev=>[...prev,{...d,origen:'reparto'}]);nuevos++;}});const ahora=new Date().toLocaleString('es-AR');setSincUltimaSync(ahora);localStorage.setItem('ec_sinc_ultima',ahora);alert(nuevos>0?'✅ '+nuevos+' movimiento(s) importado(s)':'No hay movimientos nuevos');}
-    catch(e){alert('Error al importar: '+e.message);}
-    setSincImportando(false);
-  };
+  const sincRep=useSincReparto(uid);
 
   const[movs,setMovs,rM]=useFirestoreColl(uid,'movimientos',[]);
+  // ── Traer lo nuevo de la App de Reparto (13/12/2026) ──
+  // Se trae solo al abrir la app y cada vez que se vuelve a ella (como mucho
+  // una vez por minuto), y con el botón 🔄 del encabezado. Espera a que los
+  // movimientos estén cargados, para no duplicar nada.
+  const movsRef=useRef(movs);movsRef.current=movs;
+  const setMovsSRRef=useRef(setMovs);setMovsSRRef.current=setMovs;
+  const sincRef=useRef(sincRep);sincRef.current=sincRep;
+  const ultImpSR=useRef(0);
+  const[avisoSR,setAvisoSR]=useState(null);
+  const avisoSRTimer=useRef(null);
+  const mostrarAvisoSR=useCallback(msg=>{clearTimeout(avisoSRTimer.current);setAvisoSR(msg);avisoSRTimer.current=setTimeout(()=>setAvisoSR(null),4500);},[]);
+  const syncReparto=useCallback(manual=>{
+    const sr=sincRef.current;
+    if(manual&&!sr.token){mostrarAvisoSR('🔗 Este dispositivo no está vinculado con la App de Reparto. Andá a Config → Vincular con App de Reparto.');return;}
+    if(!uid||!rM||!sr.token||sr.importando)return;
+    if(!manual&&Date.now()-ultImpSR.current<60000)return;
+    ultImpSR.current=Date.now();
+    sr.importar(x=>setMovsSRRef.current(x),{movsActuales:movsRef.current,onFin:n=>{
+      if(n>0)mostrarAvisoSR('✅ '+n+(n===1?' movimiento nuevo':' movimientos nuevos')+' de la App de Reparto');
+      else if(manual)mostrarAvisoSR(n===-1?'⚠️ No se pudo leer la App de Reparto. Revisá la conexión.':'Sin novedades de la App de Reparto');
+    }});
+  },[uid,rM,mostrarAvisoSR]);
+  useEffect(()=>{if(uid&&rM&&sincRep.token)syncReparto(false);},[uid,rM,sincRep.token,syncReparto]);
+  useEffect(()=>{
+    const f=()=>{if(document.visibilityState==='visible')syncReparto(false);};
+    document.addEventListener('visibilitychange',f);window.addEventListener('focus',f);
+    return()=>{document.removeEventListener('visibilitychange',f);window.removeEventListener('focus',f);};
+  },[syncReparto]);
   const[tarj,setTarj,rT]=useFirestoreColl(uid,'tarjetas',[]);
   const[fijos,setFijos,rF]=useFirestoreColl(uid,'gastosFijos',FDEF);
   const[pagos,setPagos,rP]=useFirestore(uid,'pagosFijos',[]);
@@ -2448,14 +2533,15 @@ function App(){
     case'fijos':return<GastosFijos fijos={fijos} movs={movs} setMovs={setMovs} onAgregar={()=>{setEFijo(null);setMFijo(true);}} onEditar={f=>{setEFijo(f);setMFijo(true);}} onEliminar={delFijo} mostrarDeshacer={mostrarDeshacer}/>;
     case'mas':return<Dashboard diseno="mas" movs={movs} setMovs={setMovs} fijos={fijos} pagos={pagos} tarjetas={tarj} onNuevo={t=>abrirMov(typeof t==='string'?t:null)} onVoz={iniciarVoz}/>;
     case'arqueo':return<Arqueo movs={movs} onVolver={()=>setPant('dashboard')}/>;
-    case'config':return<Config user={getLicenciaEC()} onCerrarSesion={cerrarSesion} tema={tema} setTema={setTema} diseno={diseno} setDiseno={setDiseno} esc={esc} setEsc={setEsc} integracion={integracion} onExportar={exportarDatos} onImportar={importarDatos} onLimpiar={limpiarDatos} onInforme={()=>setShowInforme(true)} sincToken={sincToken} sincImportando={sincImportando} sincUltimaSync={sincUltimaSync} generarSincToken={generarSincToken} resetSincToken={resetSincToken} importarDesdeReparto={importarDesdeReparto}/>;
+    case'config':return<Config user={getLicenciaEC()} onCerrarSesion={cerrarSesion} tema={tema} setTema={setTema} diseno={diseno} setDiseno={setDiseno} esc={esc} setEsc={setEsc} integracion={integracion} onExportar={exportarDatos} onImportar={importarDatos} onLimpiar={limpiarDatos} onInforme={()=>setShowInforme(true)} sincRep={sincRep} onSyncReparto={()=>syncReparto(true)}/>;
   }};
 
   const navPant=['dashboard','tarjetas','fijos','config'];
   const fabAccion=pant==='tarjetas'?(()=>{setETarj(null);setMTarj(true);}):pant==='fijos'?(()=>{setEFijo(null);setMFijo(true);}):iniciarVoz;
   const iconoFab=pant==='tarjetas'||pant==='fijos'?'+':'🎤';
   return<>
-    <HeaderApp onInicio={()=>setPant('dashboard')}/>
+    <HeaderApp onInicio={()=>setPant('dashboard')} onRecargar={()=>syncReparto(true)} recargando={sincRep.importando}/>
+    {avisoSR&&<div style={{position:'absolute',left:14,right:14,top:70,zIndex:310,background:'var(--card)',border:'1px solid var(--border)',borderRadius:14,padding:'10px 14px',fontSize:13,fontWeight:600,color:'var(--text)',boxShadow:'0 8px 24px rgba(0,0,0,0.25)'}} onClick={()=>setAvisoSR(null)}>{avisoSR}</div>}
     {diseno==='pestanas'&&navPant.includes(pant)&&<TabsArriba act={pant} go={setPant}/>}
     <div onTouchStart={onTouchStart} onTouchEnd={onTouchEnd} style={{flex:1,display:'flex',flexDirection:diseno==='riel'?'row':'column',minHeight:0,position:'relative'}}>
       {diseno==='riel'
